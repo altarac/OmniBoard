@@ -131,6 +131,9 @@
       <!-- 4. Spotlight Overlay Layer -->
       <div id="spotlight-layer" class="absolute top-0 left-0 z-[25] pointer-events-none transition-opacity duration-300"></div>
 
+      <!-- 5. Collaborative Cursors Layer -->
+      <div id="cursors-layer" class="absolute top-0 left-0 z-40 pointer-events-none"></div>
+
       <!-- In-Place Visibility Toggle & Group Controls -->
       <div id="visibility-toggle" class="absolute pointer-events-auto hidden z-30 ui-layer">
       </div>
@@ -194,6 +197,7 @@
       <input type="file" id="file-upload" class="hidden" accept=".json">
       <button onclick="saveProject()" class="p-1.5 hover:bg-slate-100 hover:text-blue-600 rounded-lg transition-colors" title="Save Project"><i class="ph ph-floppy-disk text-base"></i></button>
       <button onclick="openDriveModal()" class="p-1.5 hover:bg-slate-100 hover:text-emerald-600 rounded-lg transition-colors relative" title="Google Drive"><i class="ph ph-cloud-arrow-up text-base"></i><span id="drive-badge" class="absolute top-0 right-0 w-2.5 h-2.5 bg-emerald-500 border-2 border-white rounded-full hidden"></span></button>
+      <button onclick="clearBoard()" class="p-1.5 hover:bg-red-50 hover:text-red-500 rounded-lg transition-colors" title="Clear Canvas (Start Fresh)"><i class="ph ph-trash text-base"></i></button>
       <div class="w-px h-4 bg-slate-200 mx-1"></div>
       
       <button onclick="document.getElementById('pres-upload').click()" class="p-1.5 hover:bg-slate-100 hover:text-blue-600 rounded-lg transition-colors" title="Import Presentation (Save as PDF first)"><i class="ph ph-upload-simple text-base"></i></button>
@@ -433,6 +437,29 @@
         <button onclick="saveProjectToDrive({ saveAs: true })" class="w-full bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 py-2.5 rounded-xl font-bold transition-all active:scale-95 flex items-center justify-center gap-2"><i class="ph ph-copy"></i> Save Copy to Drive</button>
       </div>
     </div>
+  </div>
+  <!-- Bookmarks Matrix View / Reorder Modal -->
+  <div id="bookmarks-matrix-modal" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm hidden flex items-center justify-center z-[140] p-4 ui-layer" onclick="closeBookmarksMatrix()">
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-4xl flex flex-col max-h-[90vh] overflow-hidden modal-animate" onclick="event.stopPropagation()">
+      <div class="flex items-center justify-between px-6 py-5 border-b border-slate-100 bg-slate-50">
+        <h2 class="text-xl font-bold flex items-center gap-2 text-slate-800"><i class="ph ph-squares-four text-violet-500 text-2xl"></i> Organize Bookmarks</h2>
+        <button onclick="closeBookmarksMatrix()" class="p-2 hover:bg-slate-200 rounded-full transition-colors text-slate-500"><i class="ph ph-x text-lg"></i></button>
+      </div>
+      <div class="p-6 overflow-y-auto bg-slate-50 flex-1">
+         <p class="text-xs text-slate-500 mb-6">Drag and drop the cards below to change the order of your bookmarks/scenes. The changes will update immediately.</p>
+         <div id="bookmarks-matrix-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+             <!-- Populated dynamically -->
+         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Follow Host Indicator (Floating) -->
+  <div id="follow-host-indicator" class="fixed bottom-6 right-6 z-[100] ui-layer hidden">
+      <button onclick="toggleFollowHost()" class="flex items-center gap-2 px-4 py-2.5 bg-white hover:bg-slate-50 text-slate-700 rounded-full shadow-lg border border-slate-200/80 font-bold text-xs transition-all active:scale-95">
+          <span id="follow-host-dot" class="w-2.5 h-2.5 rounded-full bg-green-500 animate-pulse"></span>
+          <span id="follow-host-text">Following Host</span>
+      </button>
   </div>
 
   <!-- APPLICATION LOGIC -->
@@ -674,6 +701,7 @@
       textOptions: { fontSize: 24, textAlign: 'left', verticalAlign: 'center', isBold: false, isItalic: false, isUnderline: false, isHighlight: false },
       scenes: [],            
       activeSceneIndex: -1,
+      followHost: true,
       revealedHiddenOrder: null,
       showAllHidden: false,
       hiddenCounter: 0,
@@ -688,6 +716,7 @@
     // --- Touch Gesture State ---
     const activePointers = new Map();
     const remoteDrafts = new Map();
+    const remoteCursors = new Map();
     let pinchInitialDist = 0;
     let pinchInitialScale = 1;
     let pinchInitialPan = {x:0, y:0};
@@ -697,6 +726,56 @@
     let appHistory = [];
     let historyIndex = -1;
     const MAX_HISTORY = 50;
+
+    function autoSaveToLocalStorage() {
+        if (isReceivingSync) return;
+        try {
+            const dataToSave = {
+                elements: state.elements,
+                windows: state.windows,
+                bgColor: state.bgColor,
+                projectName: state.projectName,
+                scenes: state.scenes,
+                activeSceneIndex: state.activeSceneIndex,
+                pan: state.pan,
+                scale: state.scale,
+                showGrid: state.showGrid,
+                snapToGrid: state.snapToGrid,
+                hiddenCounter: state.hiddenCounter
+            };
+            localStorage.setItem('omniboard.autosave', JSON.stringify(dataToSave));
+        } catch (err) {
+            console.warn('Failed to auto-save to localStorage:', err);
+        }
+    }
+
+    function loadSavedSession() {
+        try {
+            const raw = localStorage.getItem('omniboard.autosave');
+            if (!raw) return false;
+            const data = JSON.parse(raw);
+            if (!data || !data.elements) return false;
+            
+            state.elements = data.elements || [];
+            state.windows = data.windows || [];
+            state.bgColor = data.bgColor || '#ffffff';
+            state.projectName = data.projectName || 'Untitled Project';
+            state.scenes = data.scenes || [];
+            state.activeSceneIndex = data.activeSceneIndex ?? -1;
+            state.pan = data.pan || { x: 0, y: 0 };
+            state.scale = data.scale || 1.0;
+            state.showGrid = data.showGrid ?? true;
+            state.snapToGrid = data.snapToGrid ?? false;
+            state.hiddenCounter = data.hiddenCounter || 0;
+            
+            appHistory = [];
+            historyIndex = -1;
+            return true;
+        } catch (err) {
+            console.warn('Failed to load saved session:', err);
+            return false;
+        }
+    }
 
     function saveHistory() {
         if (isReceivingSync) return; // Prevent incoming changes from hijacking local undo aggressively
@@ -708,6 +787,7 @@
         else historyIndex++;
         
         broadcastState(); // Broadcast the update to live session participants
+        autoSaveToLocalStorage();
     }
 
     function undo() {
@@ -717,6 +797,7 @@
             state.elements = snap.elements; state.windows = snap.windows; state.selectedElementIds = [];
             queueRender(); showToast('Undo', 'ph-arrow-u-up-left');
             broadcastState();
+            autoSaveToLocalStorage();
         }
     }
 
@@ -727,6 +808,7 @@
             state.elements = snap.elements; state.windows = snap.windows; state.selectedElementIds = [];
             queueRender(); showToast('Redo', 'ph-arrow-u-up-right');
             broadcastState();
+            autoSaveToLocalStorage();
         }
     }
 
@@ -790,6 +872,10 @@
         state.pan.y = cy - (cy - state.pan.y) * (newScale / state.scale);
         
         state.scale = newScale;
+        if (!isHost && state.followHost) {
+            updateState({ followHost: false });
+            showToast('View unlocked from host', 'ph-lock-simple-open');
+        }
         fastTransformUpdate();
         throttledViewportBroadcast();
         queueRender();
@@ -1105,6 +1191,11 @@
           renderElements();
           renderUI();
           renderScenes();
+          
+          const matrixModal = document.getElementById('bookmarks-matrix-modal');
+          if (matrixModal && !matrixModal.classList.contains('hidden')) {
+              renderBookmarksMatrixGrid();
+          }
       } catch (err) {
           console.error("Rendering error:", err);
       }
@@ -1675,6 +1766,7 @@
                 </div>
                 <div class="flex items-center gap-1">
                     <input type="text" value="${currentScene.name || 'Scene ' + (i+1)}" onchange="updateSceneName(${i}, this.value)" class="flex-1 text-xs font-bold text-slate-700 bg-white border border-slate-200 px-2 py-1.5 rounded-md outline-none focus:border-blue-400 truncate shadow-sm" placeholder="Name..." />
+                    <button onclick="openBookmarksMatrix()" class="p-1.5 text-violet-600 hover:bg-violet-50 rounded-md transition-colors" title="Organize Bookmarks (Matrix View)"><i class="ph ph-squares-four text-base"></i></button>
                     <button onclick="addScene()" class="p-1.5 text-blue-600 hover:bg-blue-50 rounded-md transition-colors" title="Save Current View"><i class="ph ph-plus text-base"></i></button>
                     <button onclick="deleteScene(${i})" class="p-1.5 text-red-500 hover:bg-red-50 rounded-md transition-colors" title="Delete Scene"><i class="ph ph-trash text-base"></i></button>
                 </div>
@@ -1788,6 +1880,12 @@
             <div class="glass-panel p-2 rounded-2xl flex items-center gap-1 z-40 max-w-[95vw] shadow-lg fade-in pointer-events-auto">
               <div class="cursor-move p-1 hover:text-slate-900 transition-colors text-slate-400 shrink-0" data-action="moveToolbar" title="Drag Toolbar">
                 <i class="ph ph-dots-six-vertical text-2xl pointer-events-none"></i>
+              </div>
+              <div class="shrink-0 w-px h-8 bg-slate-200 mx-1"></div>
+
+              <div class="flex items-center gap-0.5 shrink-0">
+                <button onclick="undo()" class="p-2 hover:bg-slate-100 hover:text-slate-900 rounded-lg transition-colors text-slate-600" title="Undo (Ctrl+Z)"><i class="ph ph-arrow-u-up-left text-lg pointer-events-none"></i></button>
+                <button onclick="redo()" class="p-2 hover:bg-slate-100 hover:text-slate-900 rounded-lg transition-colors text-slate-600" title="Redo (Ctrl+Y)"><i class="ph ph-arrow-u-up-right text-lg pointer-events-none"></i></button>
               </div>
               <div class="shrink-0 w-px h-8 bg-slate-200 mx-1"></div>
               
@@ -2112,6 +2210,7 @@
         if (!isReceivingSync && syncKeys.some(k => Object.keys(newState).includes(k))) {
             broadcastState();
         }
+        autoSaveToLocalStorage();
     }
     
     function updateSelectedElement(updates) {
@@ -2129,7 +2228,6 @@
         }
         state.activeShape = shapeId;
         state.activeTool = shapeId;
-        state.openToolOptions = null;
         render();
     }
     
@@ -2302,6 +2400,47 @@
     }
     function resetCanvas() { updateState({ scale: 1, pan: { x: 0, y: 0 } }); throttledViewportBroadcast(); showToast('Canvas Reset', 'ph-arrows-in'); }
 
+    function clearBoard() {
+        if (!requireParticipantCanvasAccess()) return;
+        if (!confirm("Are you sure you want to clear the entire board? This will delete all elements, bookmarks, and windows.")) return;
+        
+        const initWinW = 420;
+        const initWinH = 500;
+        const initWinX = (window.innerWidth / 2) - (initWinW / 2);
+        const initWinY = (window.innerHeight / 2) - (initWinH / 2);
+
+        updateState({
+            elements: [],
+            windows: [{ 
+                id: '1', 
+                x: initWinX, 
+                y: initWinY, 
+                width: initWinW, 
+                height: initWinH, 
+                code: DEFAULT_HTML, 
+                url: '', 
+                youtube: '', 
+                title: 'Getting Started Guide', 
+                isLocked: false, 
+                dragLocked: false 
+            }],
+            scenes: [],
+            activeSceneIndex: -1,
+            pan: { x: 0, y: 0 },
+            scale: 1,
+            selectedElementIds: [],
+            editingElementId: null,
+            currentElement: null,
+            editingWindowId: null
+        });
+        
+        saveHistory();
+        render();
+        broadcastState();
+        autoSaveToLocalStorage();
+        showToast('Board Cleared', 'ph-trash');
+    }
+
     // --- Scenes Logic ---
     function addScene() {
       if (!requireParticipantCanvasAccess()) return;
@@ -2358,6 +2497,146 @@
       }
       
       animateViewTo(targetPan, targetScale);
+    }
+
+    let draggedSceneIndex = null;
+
+    function openBookmarksMatrix() {
+        document.getElementById('bookmarks-matrix-modal').classList.remove('hidden');
+        renderBookmarksMatrixGrid();
+    }
+
+    function closeBookmarksMatrix() {
+        document.getElementById('bookmarks-matrix-modal').classList.add('hidden');
+    }
+
+    function renderBookmarksMatrixGrid() {
+        const grid = document.getElementById('bookmarks-matrix-grid');
+        if (!grid) return;
+        
+        if (state.scenes.length === 0) {
+            grid.innerHTML = `
+                <div class="col-span-full py-12 flex flex-col items-center justify-center text-slate-400 gap-3">
+                    <i class="ph ph-video-camera text-5xl"></i>
+                    <p class="text-sm font-semibold">No bookmarks created yet.</p>
+                    <button onclick="closeBookmarksMatrix(); addScene();" class="mt-2 bg-violet-600 hover:bg-violet-700 text-white font-bold py-2 px-4 rounded-xl text-xs flex items-center gap-1.5 transition-all shadow-sm active:scale-95">
+                        <i class="ph ph-plus"></i> Create First Bookmark
+                    </button>
+                </div>
+            `;
+            return;
+        }
+
+        let html = '';
+        state.scenes.forEach((scene, index) => {
+            const isActive = index === state.activeSceneIndex;
+            const borderClass = isActive ? 'border-violet-500 ring-2 ring-violet-200' : 'border-slate-200 hover:border-slate-300';
+            const name = scene.name || `Bookmark ${index + 1}`;
+            
+            html += `
+                <div class="bookmark-matrix-card relative bg-white border-2 ${borderClass} rounded-xl p-3 shadow-sm hover:shadow-md cursor-grab active:cursor-grabbing transition-all flex flex-col gap-2 group"
+                     draggable="true"
+                     data-index="${index}"
+                     ondragstart="handleBookmarkDragStart(event, ${index})"
+                     ondragover="handleBookmarkDragOver(event, ${index})"
+                     ondragenter="handleBookmarkDragEnter(event, ${index})"
+                     ondragleave="handleBookmarkDragLeave(event, ${index})"
+                     ondragend="handleBookmarkDragEnd(event)"
+                     ondrop="handleBookmarkDrop(event, ${index})"
+                     onclick="goToScene(${index})"
+                >
+                    <div class="h-28 bg-gradient-to-br from-violet-100 to-indigo-100 rounded-lg flex items-center justify-center text-indigo-500 group-hover:from-violet-200 group-hover:to-indigo-200 transition-colors relative overflow-hidden pointer-events-none">
+                        <i class="ph ph-video-camera text-4xl opacity-30 absolute -bottom-2 -right-2 transform rotate-12 scale-125"></i>
+                        <span class="text-3xl font-extrabold select-none">${index + 1}</span>
+                    </div>
+                    <div class="flex items-center gap-1.5 mt-1" draggable="false" onmousedown="event.stopPropagation()" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+                        <input type="text"
+                               value="${name}"
+                               draggable="false"
+                               onmousedown="event.stopPropagation()"
+                               onpointerdown="event.stopPropagation()"
+                               onchange="updateSceneName(${index}, this.value); renderBookmarksMatrixGrid();"
+                               onkeydown="if(event.key==='Enter') this.blur();"
+                               class="w-full text-xs font-bold text-slate-700 bg-slate-50 hover:bg-slate-100 focus:bg-white border border-slate-200 hover:border-slate-300 focus:border-violet-500 rounded px-2 py-1 outline-none transition-all"
+                               placeholder="Scene name..." />
+                        <button onclick="event.stopPropagation(); deleteScene(${index}); renderBookmarksMatrixGrid();"
+                                draggable="false"
+                                onmousedown="event.stopPropagation()"
+                                onpointerdown="event.stopPropagation()"
+                                class="p-1 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded transition-colors"
+                                title="Delete Scene">
+                            <i class="ph ph-trash text-sm"></i>
+                        </button>
+                    </div>
+                </div>
+            `;
+        });
+        
+        grid.innerHTML = html;
+    }
+
+    function handleBookmarkDragStart(e, index) {
+        draggedSceneIndex = index;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', index);
+        const card = e.currentTarget;
+        card.classList.add('opacity-40');
+    }
+
+    function handleBookmarkDragOver(e, index) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        return false;
+    }
+
+    function handleBookmarkDragEnter(e, index) {
+        e.preventDefault();
+        if (index === draggedSceneIndex) return;
+        const card = e.currentTarget;
+        card.classList.add('border-violet-500', 'bg-violet-50/50', 'scale-[1.02]');
+    }
+
+    function handleBookmarkDragLeave(e, index) {
+        const card = e.currentTarget;
+        card.classList.remove('border-violet-500', 'bg-violet-50/50', 'scale-[1.02]');
+    }
+
+    function handleBookmarkDragEnd(e) {
+        const card = e.currentTarget;
+        card.classList.remove('opacity-40');
+        document.querySelectorAll('.bookmark-matrix-card').forEach(el => {
+            el.classList.remove('border-violet-500', 'bg-violet-50/50', 'scale-[1.02]');
+        });
+        draggedSceneIndex = null;
+    }
+
+    function handleBookmarkDrop(e, targetIndex) {
+        e.preventDefault();
+        e.stopPropagation();
+        
+        const card = e.currentTarget;
+        card.classList.remove('border-violet-500', 'bg-violet-50/50', 'scale-[1.02]');
+        
+        if (draggedSceneIndex !== null && draggedSceneIndex !== targetIndex) {
+            if (!requireParticipantCanvasAccess()) return;
+            
+            // Swap the scenes at draggedSceneIndex and targetIndex
+            const temp = state.scenes[draggedSceneIndex];
+            state.scenes[draggedSceneIndex] = state.scenes[targetIndex];
+            state.scenes[targetIndex] = temp;
+            
+            // If one of the swapped scenes was the active scene, update the activeSceneIndex
+            if (state.activeSceneIndex === draggedSceneIndex) {
+                state.activeSceneIndex = targetIndex;
+            } else if (state.activeSceneIndex === targetIndex) {
+                state.activeSceneIndex = draggedSceneIndex;
+            }
+            
+            renderBookmarksMatrixGrid();
+            render();
+            broadcastState();
+            autoSaveToLocalStorage();
+        }
     }
 
     function slideCanvas(direction) {
@@ -3076,6 +3355,87 @@
         e.target.value = '';
     });
 
+    document.getElementById('pres-upload').addEventListener('change', async (e) => {
+        if (!requireParticipantCanvasAccess()) {
+            e.target.value = '';
+            return;
+        }
+        const file = e.target.files[0];
+        if (!file) return;
+
+        showToast('Processing PDF presentation...', 'ph-spinner animate-spin');
+        
+        try {
+            const arrayBuffer = await file.arrayBuffer();
+            const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+            const pageCount = pdf.numPages;
+            if (pageCount === 0) throw new Error("PDF contains no pages.");
+
+            let startY = (-state.pan.y + window.innerHeight/2)/state.scale;
+            let startX = (-state.pan.x + window.innerWidth/2)/state.scale;
+            const startSceneCount = state.scenes.length;
+
+            for (let i = 1; i <= pageCount; i++) {
+                const page = await pdf.getPage(i);
+                
+                // Render page to a canvas
+                const viewport = page.getViewport({ scale: 2.0 }); // Render at 2.0 scale for crispness
+                const tempCanvas = document.createElement('canvas');
+                const context = tempCanvas.getContext('2d');
+                tempCanvas.width = viewport.width;
+                tempCanvas.height = viewport.height;
+                
+                await page.render({ canvasContext: context, viewport: viewport }).promise;
+                
+                const dataUrl = tempCanvas.toDataURL('image/jpeg', 0.85); // JPEG is smaller than PNG for slides
+                
+                let w = viewport.width, h = viewport.height;
+                const maxDim = 1200; // Presentation slides can be slightly larger for readability
+                if (w > maxDim || h > maxDim) {
+                    if (w > h) { h = (maxDim / w) * h; w = maxDim; }
+                    else { w = (maxDim / h) * w; h = maxDim; }
+                }
+
+                const yOffset = startY + (i - 1) * (h + 100);
+                const xOffset = startX - w/2;
+                const newId = getId();
+
+                state.elements.push({
+                    id: newId,
+                    type: 'image',
+                    src: dataUrl,
+                    pt: { x: xOffset, y: yOffset },
+                    width: w,
+                    height: h,
+                    opacity: 1,
+                    isVisible: true,
+                    isLocked: true // Lock presentation slides by default so they don't drag accidentally
+                });
+
+                state.scenes.push({
+                    id: getId(),
+                    pan: { x: 0, y: 0 },
+                    scale: state.scale,
+                    centerX: startX,
+                    centerY: yOffset + h/2,
+                    viewWidth: w + 100,
+                    viewHeight: h + 100,
+                    name: `${file.name.replace(/\.[^/.]+$/, "")} - Page ${i}`
+                });
+            }
+
+            saveHistory();
+            render();
+            updateState({ isScenePanelOpen: true, activeSceneIndex: startSceneCount });
+            goToScene(startSceneCount);
+            showToast(`Imported ${pageCount} pages as presentation slides`, 'ph-check-circle');
+        } catch (err) {
+            console.error(err);
+            showToast('Failed to import PDF.', 'ph-warning');
+        }
+        e.target.value = '';
+    });
+
     document.addEventListener('paste', (e) => {
       const activeEl = safeActiveElement();
       if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) return;
@@ -3760,6 +4120,7 @@
     document.addEventListener('pointermove', (e) => {
       state.isShiftDown = e.shiftKey;
       currentPointerPos = { x: e.clientX, y: e.clientY };
+      handleCursorMove(e);
       
       let prevPt = activePointers.get(e.pointerId); 
       if (activePointers.has(e.pointerId)) activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
@@ -3802,7 +4163,16 @@
         return;
       }
       if (state.isErasing && validPointers.length > 0) { const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('.element-node'); if (el) { const id = el.dataset.elementId; state.elements = state.elements.filter(x => x.id !== id || x.isLocked); state.selectedElementIds = state.selectedElementIds.filter(x => x !== id); queueRender(); throttledBroadcast(); } }
-      if (state.isPanningCanvas && prevPt) { state.pan.x += (e.clientX - prevPt.x); state.pan.y += (e.clientY - prevPt.y); fastTransformUpdate(); throttledViewportBroadcast(); }
+      if (state.isPanningCanvas && prevPt) {
+          state.pan.x += (e.clientX - prevPt.x);
+          state.pan.y += (e.clientY - prevPt.y);
+          if (!isHost && state.followHost) {
+              updateState({ followHost: false });
+              showToast('View unlocked from host', 'ph-lock-simple-open');
+          }
+          fastTransformUpdate();
+          throttledViewportBroadcast();
+      }
       else if (state.currentElement) { 
           let rawPt = getCanvasPoint(e.clientX, e.clientY); 
           const pt = (state.snapToGrid && state.currentElement.type !== 'pen') ? applySnap(rawPt) : rawPt;
@@ -3957,6 +4327,10 @@
       if (state.isZoomLocked) {
          state.pan.x -= e.deltaX;
          state.pan.y -= e.deltaY;
+         if (!isHost && state.followHost) {
+             updateState({ followHost: false });
+             showToast('View unlocked from host', 'ph-lock-simple-open');
+         }
          fastTransformUpdate();
          throttledViewportBroadcast();
          clearTimeout(window.zoomRenderTimeout);
@@ -3967,6 +4341,10 @@
       const zs = e.ctrlKey ? 0.01 : 0.002; const ds = Math.exp(-e.deltaY * zs);
       let ns = Math.min(Math.max(state.scale * ds, 0.1), 5); const r = 1 - ns / state.scale;
       state.scale = ns; state.pan.x += (e.clientX - state.pan.x) * r; state.pan.y += (e.clientY - state.pan.y) * r; 
+      if (!isHost && state.followHost) {
+          updateState({ followHost: false });
+          showToast('View unlocked from host', 'ph-lock-simple-open');
+      }
       fastTransformUpdate();
       throttledViewportBroadcast();
       clearTimeout(window.zoomRenderTimeout);
@@ -5041,6 +5419,19 @@
         if (!data || !data.type) return;
         conn._lastSeen = Date.now();
 
+        if (data.type === 'cursor-move') {
+            const ownerId = data.ownerId || conn.peer || 'remote';
+            if (ownerId === getLocalCollabId()) return;
+            remoteCursors.set(ownerId, {
+                x: data.x,
+                y: data.y,
+                name: data.name || 'User',
+                lastSeen: Date.now()
+            });
+            renderCursors();
+            return;
+        }
+
         if (data.type === 'peer-presence') {
             const firstPresence = !conn._presenceSeen;
             conn._presenceSeen = true;
@@ -5120,7 +5511,12 @@
         if (data.type === 'sync' || data.type === 'live-sync') {
             const looksLikeHostSnapshot = !!data.state && Object.prototype.hasOwnProperty.call(data.state, 'participantDrawingPermissionVersion');
             if (!isHost && !looksLikeHostSnapshot && !hasReceivedHostCanvas) return;
-            applyCollabSnapshot(data.state, { fromHost: !isHost && looksLikeHostSnapshot, preserveViewport: isHost });
+            
+            const preserveViewportForParticipant = !isHost && !state.followHost;
+            applyCollabSnapshot(data.state, { 
+                fromHost: !isHost && looksLikeHostSnapshot, 
+                preserveViewport: isHost || preserveViewportForParticipant 
+            });
             
             // If I am the host, relay this update to OTHER connected clients
             if (isHost && connections.length > 1) {
@@ -5138,7 +5534,7 @@
         }
 
         if (data.type === 'viewport-sync') {
-            if (!isHost) {
+            if (!isHost && state.followHost) {
                 if (data.pan) state.pan = data.pan;
                 if (data.scale) state.scale = data.scale;
                 if (data.activeSceneIndex !== undefined) state.activeSceneIndex = data.activeSceneIndex;
@@ -5204,7 +5600,9 @@
         if (isSwitchingCollabRoom) return;
         connections = connections.filter(c => c.peer !== conn.peer);
         remoteDrafts.delete(conn.peer);
+        remoteCursors.delete(conn.peer);
         renderDraft();
+        renderCursors();
         if (isHost && connections.length === 0) stopHostHeartbeat();
         if (!isHost && connections.length === 0) {
             hostSnapshotSyncFailed = false;
@@ -5234,6 +5632,8 @@
         hostSnapshotSyncFailed = false;
         hostSnapshotRequestToken++;
         remoteDrafts.clear();
+        remoteCursors.clear();
+        renderCursors();
         stopHostHeartbeat();
         openCollabRoom(codeInput);
         beginHostSnapshotSync(null);
@@ -5249,6 +5649,8 @@
         leaveCollabRoom();
         connections = [];
         remoteDrafts.clear();
+        remoteCursors.clear();
+        renderCursors();
         isHost = true; // Revert to host mode for myself
         participantDrawingEnabled = false;
         participantDrawingPermissionVersion = 0;
@@ -5324,12 +5726,101 @@
                 : '<i class="ph ph-lock-key text-slate-400"></i> View only until host enables drawing';
         }
         if (retrySyncBtn) retrySyncBtn.classList.toggle('hidden', isHost || !collabRoom || !hostSnapshotSyncFailed);
+        updateFollowHostUI();
+    }
+
+    function toggleFollowHost() {
+        if (isHost || !collabRoom) return;
+        const nextFollow = !state.followHost;
+        updateState({ followHost: nextFollow });
+        if (nextFollow) {
+            showToast('Following host viewport', 'ph-lock-simple');
+            if (activeConn) {
+                requestCollabSnapshot(activeConn);
+            }
+        } else {
+            showToast('View unlocked from host', 'ph-lock-simple-open');
+        }
+        updateFollowHostUI();
+    }
+
+    function updateFollowHostUI() {
+        const indicator = document.getElementById('follow-host-indicator');
+        if (!indicator) return;
+        
+        const showIndicator = !isHost && !!collabRoom;
+        indicator.classList.toggle('hidden', !showIndicator);
+        if (!showIndicator) return;
+        
+        const dot = document.getElementById('follow-host-dot');
+        const text = document.getElementById('follow-host-text');
+        
+        if (state.followHost) {
+            dot.className = "w-2.5 h-2.5 rounded-full bg-green-500 animate-pulse";
+            text.textContent = "Following Host";
+        } else {
+            dot.className = "w-2.5 h-2.5 rounded-full bg-amber-500";
+            text.textContent = "View Unlocked (Follow Host)";
+        }
+    }
+
+    function getPeerColor(peerId) {
+        const hash = [...peerId].reduce((acc, char) => acc + char.charCodeAt(0), 0);
+        const colors = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4'];
+        return colors[hash % colors.length];
+    }
+
+    function renderCursors() {
+        const layer = document.getElementById('cursors-layer');
+        if (!layer) return;
+        
+        const now = Date.now();
+        remoteCursors.forEach((c, key) => {
+            if (now - c.lastSeen > 10000) remoteCursors.delete(key);
+        });
+        
+        let html = '';
+        remoteCursors.forEach((c, key) => {
+            const color = getPeerColor(key);
+            html += `
+                <div class="absolute pointer-events-none flex flex-col items-start" style="left: ${c.x}px; top: ${c.y}px; transition: left 0.1s ease-out, top 0.1s ease-out; transform: scale(${1 / state.scale}); transform-origin: top left;">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M4.5 3V19.5L9.75 14.25L16.5 21L19.5 18L12.75 11.25L18 6L4.5 3Z" fill="${color}" stroke="white" stroke-width="2" stroke-linejoin="round"/>
+                    </svg>
+                    <div class="px-2 py-0.5 text-white rounded text-[10px] font-bold shadow-md select-none mt-1 whitespace-nowrap" style="background-color: ${color}">${escapeHTML(c.name)}</div>
+                </div>
+            `;
+        });
+        layer.innerHTML = html;
+    }
+
+    let lastCursorBroadcastTime = 0;
+    function handleCursorMove(e) {
+        if (!collabRoom) return;
+        const now = Date.now();
+        const interval = isUsingSignalingFallback() ? 500 : 100;
+        if (now - lastCursorBroadcastTime < interval) return;
+        lastCursorBroadcastTime = now;
+        
+        const pt = getCanvasPoint(e.clientX, e.clientY);
+        broadcastCollabMessage({
+            type: 'cursor-move',
+            x: pt.x,
+            y: pt.y,
+            ownerId: getLocalCollabId(),
+            name: isHost ? 'Host' : `Guest-${getLocalCollabId().slice(-4)}`
+        });
     }
 
     function copyRoomCode() {
         const code = document.getElementById('my-room-code').value;
-        navigator.clipboard.writeText(code);
-        showToast('Code copied to clipboard!', 'ph-copy');
+        if (!code || code === 'Loading...' || code === 'Offline') {
+            showToast('Live session not initialized yet.', 'ph-warning');
+            return;
+        }
+        const inviteLink = `${window.location.origin}${window.location.pathname}?room=${code}`;
+        navigator.clipboard.writeText(inviteLink);
+        showToast('Invite link copied to clipboard!', 'ph-link');
     }
 
     // Bind real implementations to the broadcast stubs defined at the top
@@ -5377,8 +5868,24 @@
     setTimeout(initCollab, 800);
 
     // Initial render and history setup
-    saveHistory();
+    const sessionRestored = loadSavedSession();
+    if (sessionRestored) {
+        showToast('Restored last active session', 'ph-clock-counter-clockwise');
+    } else {
+        saveHistory();
+    }
     render();
+
+    // Check for room invitation in URL parameters on load
+    const urlParams = new URLSearchParams(window.location.search);
+    const roomParam = urlParams.get('room');
+    if (roomParam && roomParam.length === 6) {
+        document.getElementById('join-room-code').value = roomParam.toUpperCase();
+        setTimeout(() => {
+            joinSession();
+            openCollabModal();
+        }, 1200);
+    }
   </script>
 </body>
 </html>
