@@ -204,7 +204,7 @@
       
       <!-- COLLABORATION BUTTON -->
       <div class="w-px h-4 bg-slate-200 mx-1"></div>
-      <button onclick="document.getElementById('collab-modal').classList.remove('hidden')" class="p-1.5 hover:bg-slate-100 hover:text-green-600 rounded-lg transition-colors relative" title="Live Session">
+      <button onclick="openCollabModal()" class="p-1.5 hover:bg-slate-100 hover:text-green-600 rounded-lg transition-colors relative" title="Live Session">
         <i class="ph ph-users text-base"></i>
         <span id="collab-badge" class="absolute top-0 right-0 w-2.5 h-2.5 bg-green-500 border-2 border-white rounded-full hidden"></span>
       </button>
@@ -230,12 +230,12 @@
 
   <!-- Collab Modal -->
   <div id="collab-modal" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm hidden flex items-center justify-center z-[130] p-4 ui-layer" onclick="this.classList.add('hidden')">
-    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md flex flex-col overflow-hidden modal-animate" onclick="event.stopPropagation()">
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden modal-animate" onclick="event.stopPropagation()">
       <div class="flex items-center justify-between px-6 py-5 border-b border-slate-100 bg-slate-50">
         <h2 class="text-xl font-bold flex items-center gap-2 text-slate-800"><i class="ph ph-users text-green-500 text-2xl"></i> Live Session</h2>
         <button onclick="document.getElementById('collab-modal').classList.add('hidden')" class="p-2 hover:bg-slate-200 rounded-full transition-colors text-slate-500"><i class="ph ph-x text-lg"></i></button>
       </div>
-      <div class="p-6 flex flex-col gap-6">
+      <div class="p-6 flex flex-col gap-6 overflow-y-auto custom-scroll">
           <div class="bg-slate-50 p-4 rounded-xl border border-slate-200">
               <h3 class="text-sm font-bold text-slate-700 mb-2">Host this Canvas</h3>
               <p class="text-xs text-slate-500 mb-3">Share this short-code with participants so they can follow your live canvas.</p>
@@ -255,6 +255,24 @@
                       <button id="btn-toggle-participant-drawing" onclick="toggleParticipantDrawing()" class="shrink-0 w-12 h-6 rounded-full flex items-center px-1 transition-colors bg-slate-300 shadow-inner" title="Toggle participant drawing">
                           <span class="w-4 h-4 bg-white rounded-full transition-transform shadow-sm pointer-events-none"></span>
                       </button>
+                  </div>
+              </div>
+          </div>
+
+          <div class="bg-slate-50 p-4 rounded-xl border border-slate-200">
+              <div class="flex items-center justify-between gap-3 mb-2">
+                  <h3 class="text-sm font-bold text-slate-700">Connection Relay</h3>
+                  <span id="turn-config-status" class="text-[11px] font-bold text-slate-400">No TURN server saved</span>
+              </div>
+              <div class="flex flex-col gap-2">
+                  <input type="text" id="turn-url-input" class="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono text-slate-700" placeholder="turn:your-server.com:3478">
+                  <div class="grid grid-cols-2 gap-2">
+                      <input type="text" id="turn-username-input" class="bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-700" placeholder="Username">
+                      <input type="password" id="turn-credential-input" class="bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-700" placeholder="Credential">
+                  </div>
+                  <div class="flex gap-2">
+                      <button onclick="saveTurnConfig()" class="flex-1 bg-slate-800 hover:bg-slate-900 text-white py-2 rounded-lg text-xs font-bold transition-colors">Save TURN</button>
+                      <button onclick="clearTurnConfig()" class="px-4 bg-slate-200 hover:bg-slate-300 text-slate-700 py-2 rounded-lg text-xs font-bold transition-colors">Clear</button>
                   </div>
               </div>
           </div>
@@ -3981,22 +3999,130 @@
     const incomingCollabChunks = new Map();
     let signalRateLimitedUntil = 0;
     let signalRateLimitToastAt = 0;
+    let incomingCollabFrameScheduled = false;
+    const incomingCollabFrameQueue = [];
 
     // Unique prefixes prevent cross-app collisions on public relay brokers.
     const PREFIX = 'omniboard-v2-';
     const COLLAB_APP_ID = 'omniboard-live-canvas-v2';
     const SIGNAL_BASE_URL = 'https://ntfy.sh';
-    const RTC_CONFIG = {
-        iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' }
-        ]
-    };
+    const BASE_RTC_ICE_SERVERS = [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun.cloudflare.com:3478' }
+    ];
+    const TURN_CONFIG_STORAGE_KEY = 'omniboard.live.turnConfig';
     const COLLAB_CHUNK_SIZE = 12000;
+    const COLLAB_BUFFERED_AMOUNT_HIGH = 256 * 1024;
+    const COLLAB_BUFFERED_AMOUNT_LOW = 64 * 1024;
+    const COLLAB_MAX_RELIABLE_QUEUE = 80;
+    const COLLAB_TRANSIENT_MESSAGE_TYPES = new Set(['draft-sync', 'viewport-sync', 'live-sync']);
+    const COLLAB_DATA_CHANNEL_ONLY_TYPES = new Set([
+        'sync',
+        'host-sync',
+        'live-sync',
+        'viewport-sync',
+        'draft-sync',
+        'element-upsert',
+        'request-sync',
+        'request-host-sync',
+        'host-sync-received',
+        'participant-drawing-permission'
+    ]);
 
     function getLocalCollabId() {
         return localCollabId;
+    }
+
+    function parseTurnUrls(value) {
+        return String(value || '')
+            .split(/[\s,]+/)
+            .map(url => url.trim())
+            .filter(url => /^turns?:/i.test(url));
+    }
+
+    function getTurnConfig() {
+        try {
+            const raw = localStorage.getItem(TURN_CONFIG_STORAGE_KEY);
+            if (!raw) return { urls: '', username: '', credential: '' };
+            const config = JSON.parse(raw);
+            return {
+                urls: Array.isArray(config.urls) ? config.urls.join(', ') : String(config.urls || ''),
+                username: String(config.username || ''),
+                credential: String(config.credential || '')
+            };
+        } catch (err) {
+            console.warn('Failed to load TURN config:', err);
+            return { urls: '', username: '', credential: '' };
+        }
+    }
+
+    function getTurnIceServers() {
+        const config = getTurnConfig();
+        const urls = parseTurnUrls(config.urls);
+        if (urls.length === 0) return [];
+
+        const turnServer = { urls: urls.length === 1 ? urls[0] : urls };
+        if (config.username || config.credential) {
+            turnServer.username = config.username;
+            turnServer.credential = config.credential;
+        }
+        return [turnServer];
+    }
+
+    function getRTCConfig() {
+        return {
+            iceServers: [
+                ...BASE_RTC_ICE_SERVERS,
+                ...getTurnIceServers()
+            ]
+        };
+    }
+
+    function updateTurnConfigUI() {
+        const config = getTurnConfig();
+        const urlInput = document.getElementById('turn-url-input');
+        const usernameInput = document.getElementById('turn-username-input');
+        const credentialInput = document.getElementById('turn-credential-input');
+        const status = document.getElementById('turn-config-status');
+        if (urlInput && safeActiveElement() !== urlInput) urlInput.value = config.urls;
+        if (usernameInput && safeActiveElement() !== usernameInput) usernameInput.value = config.username;
+        if (credentialInput && safeActiveElement() !== credentialInput) credentialInput.value = config.credential;
+        if (status) {
+            const hasTurn = parseTurnUrls(config.urls).length > 0;
+            status.textContent = hasTurn ? 'TURN enabled' : 'No TURN server saved';
+            status.className = hasTurn ? 'text-[11px] font-bold text-green-600' : 'text-[11px] font-bold text-slate-400';
+        }
+    }
+
+    function saveTurnConfig() {
+        const urlInput = document.getElementById('turn-url-input');
+        const usernameInput = document.getElementById('turn-username-input');
+        const credentialInput = document.getElementById('turn-credential-input');
+        const urls = parseTurnUrls(urlInput?.value || '');
+        if (urlInput?.value.trim() && urls.length === 0) {
+            showToast('TURN URL must start with turn: or turns:', 'ph-warning');
+            return;
+        }
+        const config = {
+            urls,
+            username: usernameInput?.value.trim() || '',
+            credential: credentialInput?.value || ''
+        };
+        localStorage.setItem(TURN_CONFIG_STORAGE_KEY, JSON.stringify(config));
+        updateTurnConfigUI();
+        showToast('TURN settings saved for new live connections', 'ph-check-circle');
+    }
+
+    function clearTurnConfig() {
+        localStorage.removeItem(TURN_CONFIG_STORAGE_KEY);
+        updateTurnConfigUI();
+        showToast('TURN settings cleared', 'ph-x');
+    }
+
+    function openCollabModal() {
+        updateTurnConfigUI();
+        document.getElementById('collab-modal').classList.remove('hidden');
     }
 
     function isParticipantViewOnly() {
@@ -4164,10 +4290,12 @@
 
     function setupDataChannel(conn, channel) {
         conn.dc = channel;
+        channel.bufferedAmountLowThreshold = COLLAB_BUFFERED_AMOUNT_LOW;
         channel.onopen = () => {
             console.log('Live data channel open:', conn.peer);
             conn.open = true;
             conn._lastSeen = Date.now();
+            flushPendingCollabMessages(conn);
             if (signalConnected) startCollabPresence();
             if (isHost) {
                 conn._hasHostSnapshot = false;
@@ -4189,10 +4317,12 @@
         };
         channel.onmessage = event => {
             conn._lastSeen = Date.now();
-            handleCollabData(conn, event.data);
+            queueIncomingCollabData(conn, event.data);
         };
+        channel.onbufferedamountlow = () => flushPendingCollabMessages(conn);
         channel.onclose = () => {
             conn.open = false;
+            if (signalConnected) startCollabPresence();
             updateCollabUI();
         };
         channel.onerror = err => console.warn('Live data channel error:', err);
@@ -4200,7 +4330,7 @@
 
     function ensurePeerConnection(conn, initiator = false) {
         if (conn.pc && conn.pc.connectionState !== 'closed') return conn.pc;
-        const pc = new RTCPeerConnection(RTC_CONFIG);
+        const pc = new RTCPeerConnection(getRTCConfig());
         conn.pc = pc;
         conn._pendingIce = [];
 
@@ -4208,8 +4338,9 @@
             if (event.candidate) publishSignal({ type: 'ice', to: conn.peer, candidate: event.candidate.toJSON() });
         };
         pc.onconnectionstatechange = () => {
-            if (['failed', 'closed'].includes(pc.connectionState)) {
+            if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) {
                 conn.open = false;
+                if (signalConnected) startCollabPresence();
                 updateCollabUI();
             }
         };
@@ -4245,6 +4376,11 @@
                 if (isHost && signal.role === 'participant') {
                     if (!conn.pc || ['closed', 'failed'].includes(conn.pc.connectionState) || (!conn.open && Date.now() - (conn._lastOfferAt || 0) > 5000)) await makeOffer(conn);
                     updateCollabUI();
+                    startHostHeartbeat();
+                    if (conn.open && !conn._hasHostSnapshot) {
+                        sendCollabSnapshot(conn);
+                        sendParticipantDrawingPermission(conn);
+                    }
                 } else if (!isHost && signal.role === 'host') {
                     activeConn = conn;
                     if (signal.participantDrawingPermissionVersion !== undefined) {
@@ -4255,7 +4391,27 @@
                     }
                     updateCollabUI();
                     publishCollabPresence();
+                    if (!hasReceivedHostCanvas) beginHostSnapshotSync(conn);
                 }
+                return;
+            }
+
+            if (signal.type === 'relay-data') {
+                conn._lastSeen = Date.now();
+                queueIncomingCollabData(conn, signal.payload);
+                return;
+            }
+
+            if (signal.type === 'relay-chunk') {
+                conn._lastSeen = Date.now();
+                const mockChunk = {
+                    type: 'collab-chunk',
+                    id: signal.id,
+                    index: signal.index,
+                    total: signal.total,
+                    payload: signal.payload
+                };
+                queueIncomingCollabData(conn, JSON.stringify(mockChunk));
                 return;
             }
 
@@ -4347,6 +4503,8 @@
         activeConn = null;
         remoteDrafts.clear();
         incomingCollabChunks.clear();
+        signalRateLimitedUntil = 0;
+        signalRateLimitToastAt = 0;
 
         signalTopic = getSignalTopic(roomCode);
         collabRoom = { roomCode, transport: 'webrtc-ws' };
@@ -4437,30 +4595,157 @@
         return decodeCollabMessage(entry.chunks.join(''));
     }
 
+    function isDataChannelOnlyMessage(message) {
+        return COLLAB_DATA_CHANNEL_ONLY_TYPES.has(message?.type) || !!message?.state || !!message?.element || !!message?.pan;
+    }
+
+    function getCollabPendingKey(message) {
+        if (message?.type === 'draft-sync') return `${message.type}:${message.ownerId || 'unknown'}:${message.elementId || message.element?.id || 'draft'}`;
+        if (message?.type === 'viewport-sync') return message.type;
+        if (message?.type === 'live-sync') return message.type;
+        return `${message?.type || 'message'}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    }
+
+    function isTransientCollabMessage(message) {
+        if (!COLLAB_TRANSIENT_MESSAGE_TYPES.has(message?.type)) return false;
+        if (message.type === 'draft-sync' && !message.element) return false;
+        return true;
+    }
+
+    function queuePendingCollabMessage(target, message) {
+        if (!target) return false;
+        if (isTransientCollabMessage(message)) {
+            target._pendingTransientCollabMessages = target._pendingTransientCollabMessages || new Map();
+            target._pendingTransientCollabMessages.set(getCollabPendingKey(message), cloneCollabData(message));
+            return true;
+        }
+
+        target._pendingReliableCollabMessages = target._pendingReliableCollabMessages || [];
+        if (target._pendingReliableCollabMessages.length >= COLLAB_MAX_RELIABLE_QUEUE) {
+            target._pendingReliableCollabMessages.shift();
+        }
+        target._pendingReliableCollabMessages.push(cloneCollabData(message));
+        return true;
+    }
+
+    function hasPendingCollabMessages(target) {
+        return (target?._pendingReliableCollabMessages?.length || 0) > 0 || (target?._pendingTransientCollabMessages?.size || 0) > 0;
+    }
+
+    function sendCollabPayloadNow(target, payload) {
+        const channel = target?.dc;
+        if (!target?.open || channel?.readyState !== 'open') return false;
+
+        if (payload.length <= COLLAB_CHUNK_SIZE) {
+            channel.send(payload);
+            return true;
+        }
+
+        const chunkId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const total = Math.ceil(payload.length / COLLAB_CHUNK_SIZE);
+        for (let index = 0; index < total; index++) {
+            if (channel.bufferedAmount > COLLAB_BUFFERED_AMOUNT_HIGH) return false;
+            channel.send(encodeCollabMessage({
+                type: 'collab-chunk',
+                id: chunkId,
+                index,
+                total,
+                payload: payload.slice(index * COLLAB_CHUNK_SIZE, (index + 1) * COLLAB_CHUNK_SIZE)
+            }));
+        }
+        return true;
+    }
+
+    function sendCollabMessageToTarget(target, message, { queueOnBackpressure = true } = {}) {
+        const channel = target?.dc;
+        if (!target?.open || channel?.readyState !== 'open') return false;
+
+        if (channel.bufferedAmount > COLLAB_BUFFERED_AMOUNT_HIGH) {
+            return queueOnBackpressure ? queuePendingCollabMessage(target, message) : false;
+        }
+
+        try {
+            const didSend = sendCollabPayloadNow(target, encodeCollabMessage(message));
+            if (!didSend && queueOnBackpressure) return queuePendingCollabMessage(target, message);
+            return didSend;
+        } catch (err) {
+            target.open = false;
+            console.warn(`${isDataChannelOnlyMessage(message) ? 'Canvas' : 'Live'} data channel send failed:`, err);
+            return false;
+        }
+    }
+
+    function flushPendingCollabMessages(target) {
+        const channel = target?.dc;
+        if (!target?.open || channel?.readyState !== 'open') return;
+        if (channel.bufferedAmount > COLLAB_BUFFERED_AMOUNT_LOW) return;
+
+        const reliableQueue = target._pendingReliableCollabMessages || [];
+        while (reliableQueue.length > 0 && channel.bufferedAmount <= COLLAB_BUFFERED_AMOUNT_HIGH) {
+            const next = reliableQueue.shift();
+            if (!sendCollabMessageToTarget(target, next, { queueOnBackpressure: false })) {
+                reliableQueue.unshift(next);
+                break;
+            }
+        }
+
+        const transientMap = target._pendingTransientCollabMessages;
+        if (!transientMap || transientMap.size === 0 || channel.bufferedAmount > COLLAB_BUFFERED_AMOUNT_HIGH) return;
+        const transientMessages = [...transientMap.values()];
+        transientMap.clear();
+        for (const next of transientMessages) {
+            if (channel.bufferedAmount > COLLAB_BUFFERED_AMOUNT_HIGH || !sendCollabMessageToTarget(target, next, { queueOnBackpressure: false })) {
+                queuePendingCollabMessage(target, next);
+                break;
+            }
+        }
+    }
+
+    function isUsingSignalingFallback() {
+        return connections.length > 0 && connections.some(c => !c.open);
+    }
+
+    async function sendCollabMessageViaSignaling(target, message) {
+        const payload = encodeCollabMessage(message);
+        const toPeer = target ? target.peer : null;
+        
+        if (payload.length <= COLLAB_CHUNK_SIZE) {
+            return publishSignal({
+                type: 'relay-data',
+                to: toPeer,
+                payload: payload
+            });
+        }
+        
+        const chunkId = `relay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const total = Math.ceil(payload.length / COLLAB_CHUNK_SIZE);
+        let allSent = true;
+        for (let index = 0; index < total; index++) {
+            const chunkPayload = payload.slice(index * COLLAB_CHUNK_SIZE, (index + 1) * COLLAB_CHUNK_SIZE);
+            if (index > 0) await new Promise(r => setTimeout(r, 10));
+            const sent = await publishSignal({
+                type: 'relay-chunk',
+                to: toPeer,
+                id: chunkId,
+                index,
+                total,
+                payload: chunkPayload
+            });
+            if (!sent) allSent = false;
+        }
+        return allSent;
+    }
+
     function sendCollabMessage(conn, message) {
         try {
             const targets = conn ? [conn] : connections;
-            const payload = encodeCollabMessage(message);
             let sent = false;
             targets.forEach(target => {
-                const channel = target?.dc;
-                if (!target?.open || channel?.readyState !== 'open') return;
-                if (payload.length <= COLLAB_CHUNK_SIZE) {
-                    channel.send(payload);
+                if (sendCollabMessageToTarget(target, message)) {
+                    sent = true;
                 } else {
-                    const chunkId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-                    const total = Math.ceil(payload.length / COLLAB_CHUNK_SIZE);
-                    for (let index = 0; index < total; index++) {
-                        channel.send(encodeCollabMessage({
-                            type: 'collab-chunk',
-                            id: chunkId,
-                            index,
-                            total,
-                            payload: payload.slice(index * COLLAB_CHUNK_SIZE, (index + 1) * COLLAB_CHUNK_SIZE)
-                        }));
-                    }
+                    sendCollabMessageViaSignaling(target, message);
                 }
-                sent = true;
             });
             return sent;
         } catch (err) {
@@ -4540,7 +4825,7 @@
         hostHeartbeatInterval = setInterval(() => {
             if (!isHost || connections.length === 0) return;
             connections.forEach(conn => {
-                if (!conn._hasHostSnapshot) {
+                if (conn.open && !conn._hasHostSnapshot) {
                     sendCollabMessage(conn, {
                         type: 'host-sync',
                         state: getCollabSnapshot()
@@ -4644,6 +4929,7 @@
         if (!isHost && !participantDrawingEnabled) return;
         pendingDraftElement = cloneCollabData(element);
         if (draftBroadcastTimeout || connections.length === 0 || isReceivingSync) return;
+        const delay = isUsingSignalingFallback() ? 150 : 50;
         draftBroadcastTimeout = setTimeout(() => {
             broadcastCollabMessage({
                 type: 'draft-sync',
@@ -4653,7 +4939,7 @@
             });
             pendingDraftElement = null;
             draftBroadcastTimeout = null;
-        }, 50);
+        }, delay);
     }
 
     function broadcastDraftClear(elementId = null) {
@@ -4731,6 +5017,23 @@
         setTimeout(() => {
             isReceivingSync = false;
         }, 10);
+    }
+
+    function queueIncomingCollabData(conn, rawData) {
+        incomingCollabFrameQueue.push({ conn, rawData });
+        if (incomingCollabFrameScheduled) return;
+        incomingCollabFrameScheduled = true;
+        requestAnimationFrame(processIncomingCollabFrameQueue);
+    }
+
+    function processIncomingCollabFrameQueue() {
+        incomingCollabFrameScheduled = false;
+        const batch = incomingCollabFrameQueue.splice(0, 120);
+        batch.forEach(item => handleCollabData(item.conn, item.rawData));
+        if (incomingCollabFrameQueue.length > 0) {
+            incomingCollabFrameScheduled = true;
+            requestAnimationFrame(processIncomingCollabFrameQueue);
+        }
     }
 
     function handleCollabData(conn, rawData) {
@@ -4975,20 +5278,27 @@
         
         const hasActiveLiveSession = isHost ? connections.length > 0 : !!collabRoom;
         const isRelayRateLimited = Date.now() < signalRateLimitedUntil;
+        const openConnectionCount = connections.filter(conn => conn.open).length;
 
         if (hasActiveLiveSession) {
             badge.classList.remove('hidden');
             controlsEl.classList.remove('hidden');
-            if (isRelayRateLimited) {
-                statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-red-500 inline-block"></span> Live relay rate-limited, retrying`;
+            if (isRelayRateLimited && openConnectionCount === 0) {
+                statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-red-500 inline-block"></span> Signaling relay rate-limited, retrying`;
             } else if (!signalConnected) {
                 statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 inline-block animate-pulse"></span> Connecting live relay...`;
             } else if (isHost) {
-                statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-green-500 inline-block animate-pulse"></span> Hosting (${connections.length} participant${connections.length > 1 ? 's' : ''})`;
+                if (connections.length > 0 && openConnectionCount === 0) {
+                    statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 inline-block animate-pulse"></span> Connecting direct canvas link...`;
+                } else {
+                    statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-green-500 inline-block animate-pulse"></span> Hosting (${openConnectionCount} live participant${openConnectionCount !== 1 ? 's' : ''})`;
+                }
             } else if (hostSnapshotSyncFailed) {
                 statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-red-500 inline-block"></span> Connected, host canvas not synced`;
-            } else if (hasReceivedHostCanvas) {
+            } else if (hasReceivedHostCanvas && openConnectionCount > 0) {
                 statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-blue-500 inline-block animate-pulse"></span> Synced with Host`;
+            } else if (hasReceivedHostCanvas) {
+                statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 inline-block animate-pulse"></span> Snapshot loaded, reconnecting direct link...`;
             } else if (connections.length === 0) {
                 statusEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 inline-block animate-pulse"></span> Waiting for host...`;
             } else {
@@ -5038,6 +5348,7 @@
     let viewportThrottleTimeout = null;
     throttledViewportBroadcast = () => {
         if (!isHost || connections.length === 0 || isReceivingSync || viewportThrottleTimeout) return;
+        const delay = isUsingSignalingFallback() ? 250 : 50;
         viewportThrottleTimeout = setTimeout(() => {
             connections.forEach(conn => {
                 sendCollabMessage(conn, {
@@ -5048,17 +5359,18 @@
                 });
             });
             viewportThrottleTimeout = null;
-        }, 50);
+        }, delay);
     };
 
     let throttleTimeout = null;
     throttledBroadcast = () => {
         if (throttleTimeout || connections.length === 0 || isReceivingSync) return;
         if (!isHost && !participantDrawingEnabled) return;
+        const delay = isUsingSignalingFallback() ? 200 : 50;
         throttleTimeout = setTimeout(() => {
             broadcastState();
             throttleTimeout = null;
-        }, 50); // roughly 20fps network sync rate for smooth dragging without flooding
+        }, delay);
     };
 
     // Initialize Collaboration engine after a brief pause so main UI loads instantly
